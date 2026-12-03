@@ -1,7 +1,7 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { KeyRound, ListFilter, Smartphone } from "lucide-react";
+import { ArrowLeftRight, KeyRound, ListFilter, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 export function Navigation() {
   const path = usePathname();
@@ -10,6 +10,7 @@ export function Navigation() {
       {[
         { href: "/releases", title: "安卓版本", icon: Smartphone },
         { href: "/health-options", title: "健康选项", icon: ListFilter },
+        { href: "/data-transfer", title: "导出导入", icon: ArrowLeftRight },
         { href: "/account", title: "账号安全", icon: KeyRound },
       ].map(({ href, title, icon: Icon }) => (
         <Button

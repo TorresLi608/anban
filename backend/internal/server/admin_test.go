@@ -74,6 +74,22 @@ func TestAdminIntegration(t *testing.T) {
 				}
 			}
 		}
+		fileRows, err := s.db.Query(`SELECT minio_key FROM anban_files WHERE minio_key <> ''`)
+		if err == nil {
+			var keys []string
+			for fileRows.Next() {
+				var key string
+				if fileRows.Scan(&key) == nil {
+					keys = append(keys, key)
+				}
+			}
+			fileRows.Close()
+			for _, key := range keys {
+				if err := s.objects.RemoveObject(context.Background(), s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+					t.Error(err)
+				}
+			}
+		}
 		s.Close()
 	}()
 	request := func(method, path, token string, body any) *httptest.ResponseRecorder {
@@ -286,6 +302,104 @@ func TestAdminIntegration(t *testing.T) {
 	if request("POST", "/api/v1/admin/password", token, map[string]string{"currentPassword": cfg.AdminPassword, "newPassword": "unwanted-change"}).Code != 404 {
 		t.Fatal("retired password endpoint is still active")
 	}
+
+	// 验证管理员用户列表、摘要、导出与导入（含医疗资料附件跨用户转移）
+	var userList struct {
+		Users []struct {
+			ID       string `json:"id"`
+			Username string `json:"username"`
+		} `json:"users"`
+	}
+	read(request("GET", "/api/v1/admin/users", token, nil), &userList)
+	if len(userList.Users) < 2 {
+		t.Fatal("expected at least 2 registered users")
+	}
+	sourceToken := registered["token"].(string)
+	sourceID := registered["userId"].(string)
+	targetID := ordinary["userId"].(string)
+
+	// 源用户上传一份附件并保存医疗资料与血糖记录
+	var uploadedFile struct {
+		ID string `json:"id"`
+	}
+	read(request("POST", "/api/v1/files", sourceToken, map[string]any{
+		"file":     "aGVsbG8td29ybGQ=",
+		"filename": "report.txt",
+		"size":     11,
+	}), &uploadedFile)
+	sourceVaultReq := httptest.NewRequest("PUT", "/api/v1/vault", strings.NewReader(`{
+		"data": {
+			"version": 2,
+			"records": [
+				{"id": "f1", "kind": "folder", "at": "2026-12-01T10:00:00", "fields": {"title": "检查单"}},
+				{"id": "d1", "kind": "document", "at": "2026-12-01T10:05:00", "fields": {"title": "report.txt", "folderId": "f1", "attachment": "`+uploadedFile.ID+`", "filename": "report.txt"}},
+				{"id": "g1", "kind": "bloodGlucose", "at": "2026-12-02T08:00:00", "fields": {"bloodGlucose": "5.8"}}
+			],
+			"profile": {"name": "测试患者"},
+			"settings": {}
+		},
+		"files": {
+			"`+uploadedFile.ID+`": {"chunks": ["`+uploadedFile.ID+`"], "size": 11}
+		}
+	}`))
+	sourceVaultReq.Header.Set("Authorization", "Bearer "+sourceToken)
+	sourceVaultReq.Header.Set("If-Match", `"0"`)
+	sourceVaultRes := httptest.NewRecorder()
+	s.ServeHTTP(sourceVaultRes, sourceVaultReq)
+	if sourceVaultRes.Code != 200 {
+		t.Fatalf("failed to seed source vault: %s", sourceVaultRes.Body.String())
+	}
+
+	var summary struct {
+		Medical struct {
+			Total   int `json:"total"`
+			Folders int `json:"folders"`
+			Files   int `json:"files"`
+		} `json:"medical"`
+		Health struct {
+			Total int `json:"total"`
+		} `json:"health"`
+	}
+	read(request("GET", "/api/v1/admin/users/"+sourceID+"/summary", token, nil), &summary)
+	if summary.Medical.Total != 2 || summary.Medical.Folders != 1 || summary.Medical.Files != 1 || summary.Health.Total != 1 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+
+	// 导出医疗资料 ZIP 包
+	exportRes := request("GET", "/api/v1/admin/users/"+sourceID+"/export?category=medical", token, nil)
+	if exportRes.Code != 200 || exportRes.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("export medical failed: %d %s", exportRes.Code, exportRes.Body.String())
+	}
+
+	// 将医疗资料导入目标用户（同时验证类别不匹配会被拒绝）
+	importTransfer := func(cat, mode string, payload []byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		_ = form.WriteField("category", cat)
+		_ = form.WriteField("mode", mode)
+		part, _ := form.CreateFormFile("file", "export.zip")
+		_, _ = part.Write(payload)
+		form.Close()
+		r := httptest.NewRequest("POST", "/api/v1/admin/users/"+targetID+"/import", &body)
+		r.Header.Set("Content-Type", form.FormDataContentType())
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	if importTransfer("health", "merge", exportRes.Body.Bytes()).Code != 400 {
+		t.Fatal("mismatched category import accepted")
+	}
+	var importResult struct {
+		OK              bool `json:"ok"`
+		ImportedRecords int  `json:"importedRecords"`
+		ImportedFiles   int  `json:"importedFiles"`
+	}
+	read(importTransfer("medical", "replace", exportRes.Body.Bytes()), &importResult)
+	if !importResult.OK || importResult.ImportedRecords != 2 || importResult.ImportedFiles != 1 {
+		t.Fatalf("unexpected import result: %+v", importResult)
+	}
+
 	read(request("POST", "/api/v1/admin/logout", token, nil), &registered)
 	if request("GET", "/api/v1/admin/me", token, nil).Code != 401 {
 		t.Fatal("logout did not revoke admin session")

@@ -56,20 +56,24 @@ func (c *Server) publicAndroidUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Server) admin(w http.ResponseWriter, r *http.Request, username string) {
-	switch r.URL.Path {
-	case "/api/v1/admin/me":
+	switch {
+	case r.URL.Path == "/api/v1/admin/me":
 		if r.Method != "GET" {
 			fail(w, 405, "method not allowed")
 			return
 		}
 		writeJSON(w, 200, map[string]string{"username": username})
-	case "/api/v1/admin/android-release":
+	case r.URL.Path == "/api/v1/admin/android-release":
 		c.adminRelease(w, r)
-	case "/api/v1/admin/health-options":
+	case r.URL.Path == "/api/v1/admin/health-options":
 		c.adminHealthOptions(w, r)
-	case "/api/v1/admin/apks":
+	case r.URL.Path == "/api/v1/admin/apks":
 		c.uploadAPK(w, r)
-	case "/api/v1/admin/logout":
+	case r.URL.Path == "/api/v1/admin/users":
+		c.adminUsers(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/v1/admin/users/"):
+		c.adminUserTransfer(w, r)
+	case r.URL.Path == "/api/v1/admin/logout":
 		if r.Method != "POST" {
 			fail(w, 405, "method not allowed")
 			return
