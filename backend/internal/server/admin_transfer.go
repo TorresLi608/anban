@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -118,13 +119,15 @@ type exportFileMeta struct {
 }
 
 type exportPackage struct {
-	Format     string                    `json:"format"`
-	Version    int                       `json:"version"`
-	Category   string                    `json:"category"`
-	ExportedAt string                    `json:"exportedAt"`
-	SourceUser map[string]string         `json:"sourceUser"`
-	Records    []careRecord              `json:"records"`
-	Files      map[string]exportFileMeta `json:"files"`
+	Format       string                    `json:"format"`
+	Version      int                       `json:"version"`
+	Category     string                    `json:"category"`
+	ExportedAt   string                    `json:"exportedAt"`
+	IncludeFiles bool                      `json:"includeFiles,omitempty"`
+	DateRange    map[string]string         `json:"dateRange,omitempty"`
+	SourceUser   map[string]string         `json:"sourceUser"`
+	Records      []careRecord              `json:"records"`
+	Files        map[string]exportFileMeta `json:"files"`
 }
 
 type uploadedChunkRecord struct {
@@ -578,6 +581,151 @@ func (c *Server) adminUserTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// 解析可选日期筛选参数（YYYY-MM-DD，按本地时区全天覆盖）
+func parseDateRange(startStr, endStr string) (time.Time, time.Time, error) {
+	var start, end time.Time
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr != "" {
+		t, err := time.ParseInLocation("2006-01-02", startStr, time.Local)
+		if err != nil {
+			return start, end, fmt.Errorf("开始日期格式无效：%s", startStr)
+		}
+		start = t
+	}
+	if endStr != "" {
+		t, err := time.ParseInLocation("2006-01-02", endStr, time.Local)
+		if err != nil {
+			return start, end, fmt.Errorf("结束日期格式无效：%s", endStr)
+		}
+		end = time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 999999999, time.Local)
+	}
+	if !start.IsZero() && !end.IsZero() && end.Before(start) {
+		return start, end, errors.New("结束日期不能早于开始日期")
+	}
+	return start, end, nil
+}
+
+// 按分类与可选日期范围筛选记录，并自动补全医疗资料及行程的关联依赖闭环，确保导出包完整可导入
+func filterRecordsByCategoryAndDate(all []careRecord, category string, start, end time.Time) []careRecord {
+	kinds := categoryKinds(category)
+	hasDateFilter := !start.IsZero() || !end.IsZero()
+
+	inRange := func(r careRecord) bool {
+		if !hasDateFilter {
+			return true
+		}
+		t, err := parseFlexibleTime(r.At)
+		if err != nil {
+			return false
+		}
+		local := t.In(time.Local)
+		if !start.IsZero() && local.Before(start) {
+			return false
+		}
+		if !end.IsZero() && local.After(end) {
+			return false
+		}
+		return true
+	}
+
+	byID := make(map[string]careRecord, len(all))
+	selected := map[string]bool{}
+	for _, r := range all {
+		byID[r.ID] = r
+		if kinds[r.Kind] && inRange(r) {
+			selected[r.ID] = true
+		}
+	}
+
+	if hasDateFilter {
+		switch category {
+		case "medical":
+			// 递归补全：看诊关联档案/文件夹、文件夹子内容、医嘱关联看诊以及所有祖先文件夹
+			changed := true
+			for changed {
+				changed = false
+				for id := range selected {
+					r := byID[id]
+					switch r.Kind {
+					case "folder", "document":
+						if pid := strings.TrimSpace(r.Fields["folderId"]); pid != "" {
+							if p, ok := byID[pid]; ok && p.Kind == "folder" && !selected[pid] {
+								selected[pid] = true
+								changed = true
+							}
+						}
+					case "visit":
+						if ids, err := parseJSONStringList(r.Fields["archiveIds"]); err == nil {
+							for _, aid := range ids {
+								if target, ok := byID[aid]; ok && (target.Kind == "folder" || target.Kind == "document") && !selected[aid] {
+									selected[aid] = true
+									changed = true
+								}
+							}
+						}
+					case "instruction":
+						if vid := strings.TrimSpace(r.Fields["visitId"]); vid != "" {
+							if v, ok := byID[vid]; ok && v.Kind == "visit" && !selected[vid] {
+								selected[vid] = true
+								changed = true
+							}
+						}
+					}
+				}
+				// 若看诊关联了整个文件夹，同时补全该文件夹内的子文件夹与档案（与客户端 archiveSelection 规则一致）
+				for id := range selected {
+					if byID[id].Kind != "visit" {
+						continue
+					}
+					if ids, err := parseJSONStringList(byID[id].Fields["archiveIds"]); err == nil {
+						linkedSet := map[string]bool{}
+						for _, aid := range ids {
+							if byID[aid].Kind == "folder" {
+								linkedSet[aid] = true
+							}
+						}
+						for expand := true; expand; {
+							expand = false
+							for _, rec := range all {
+								if (rec.Kind == "folder" || rec.Kind == "document") && linkedSet[strings.TrimSpace(rec.Fields["folderId"])] {
+									if !linkedSet[rec.ID] {
+										linkedSet[rec.ID] = true
+										expand = true
+									}
+									if !selected[rec.ID] {
+										selected[rec.ID] = true
+										changed = true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		case "journey":
+			for id := range selected {
+				r := byID[id]
+				if r.Kind == "journeyEntry" {
+					if jid := strings.TrimSpace(r.Fields["journeyId"]); jid != "" {
+						if j, ok := byID[jid]; ok && j.Kind == "journey" {
+							selected[jid] = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	result := make([]careRecord, 0, len(selected))
+	for _, r := range all {
+		if selected[r.ID] {
+			result = append(result, r)
+		}
+	}
+	return result
+}
+
 func countAttachmentRefs(records []careRecord) int {
 	seen := map[string]bool{}
 	for _, r := range records {
@@ -588,10 +736,15 @@ func countAttachmentRefs(records []careRecord) int {
 	return len(seen)
 }
 
-// 获取选定用户的三类数据概览
+// 获取选定用户的三类数据概览（支持按日期范围实时统计）
 func (c *Server) adminUserSummary(w http.ResponseWriter, r *http.Request, userID, username string) {
 	if r.Method != "GET" {
 		fail(w, 405, "method not allowed")
+		return
+	}
+	start, end, err := parseDateRange(r.URL.Query().Get("startDate"), r.URL.Query().Get("endDate"))
+	if err != nil {
+		fail(w, 400, err.Error())
 		return
 	}
 	m, rev, updated, status, err := c.loadUserVault(r.Context(), userID)
@@ -615,36 +768,36 @@ func (c *Server) adminUserSummary(w http.ResponseWriter, r *http.Request, userID
 		return
 	}
 
-	var medicalRecs, healthRecs, journeyRecs []careRecord
-	var folders, documents, visits, instructions int
-	var journeys, entries int
-	healthByKind := map[string]int{}
+	medicalRecs := filterRecordsByCategoryAndDate(m.Data.Records, "medical", start, end)
+	healthRecs := filterRecordsByCategoryAndDate(m.Data.Records, "health", start, end)
+	journeyRecs := filterRecordsByCategoryAndDate(m.Data.Records, "journey", start, end)
 
-	for _, rec := range m.Data.Records {
-		switch {
-		case medicalRecordKinds[rec.Kind]:
-			medicalRecs = append(medicalRecs, rec)
-			switch rec.Kind {
-			case "folder":
-				folders++
-			case "document":
-				documents++
-			case "visit":
-				visits++
-			case "instruction":
-				instructions++
-			}
-		case healthRecordKinds[rec.Kind]:
-			healthRecs = append(healthRecs, rec)
-			healthByKind[rec.Kind]++
-		case journeyRecordKinds[rec.Kind]:
-			journeyRecs = append(journeyRecs, rec)
-			switch rec.Kind {
-			case "journey":
-				journeys++
-			case "journeyEntry":
-				entries++
-			}
+	var folders, documents, visits, instructions int
+	for _, rec := range medicalRecs {
+		switch rec.Kind {
+		case "folder":
+			folders++
+		case "document":
+			documents++
+		case "visit":
+			visits++
+		case "instruction":
+			instructions++
+		}
+	}
+
+	healthByKind := map[string]int{}
+	for _, rec := range healthRecs {
+		healthByKind[rec.Kind]++
+	}
+
+	var journeys, entries int
+	for _, rec := range journeyRecs {
+		switch rec.Kind {
+		case "journey":
+			journeys++
+		case "journeyEntry":
+			entries++
 		}
 	}
 
@@ -682,7 +835,53 @@ func (c *Server) adminUserSummary(w http.ResponseWriter, r *http.Request, userID
 	})
 }
 
-// 导出指定用户的医疗资料、健康记录或行程为 ZIP 压缩包
+type fileDBMeta struct {
+	Filename    string
+	ContentType string
+	Size        int64
+	MinioKey    string
+}
+
+type exportFilePlan struct {
+	AttachID string
+	Meta     exportFileMeta
+	Chunks   []string
+	Keys     []string
+}
+
+type exportChunkTask struct {
+	FileIdx  int
+	ChunkIdx int
+	ChunkID  string
+	MinioKey string
+}
+
+type exportChunkResult struct {
+	Data []byte
+	Err  error
+}
+
+// 直接从 MinIO 拉取单个分块的明文原始字节（带密文校验）
+func (c *Server) fetchChunkRawBytes(ctx context.Context, userID, chunkID, minioKey string) ([]byte, error) {
+	if minioKey == "" {
+		minioKey = userID + "/" + chunkID
+	}
+	object, err := c.objects.GetObject(ctx, c.bucket, minioKey, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("读取 MinIO 附件 %s 失败", chunkID)
+	}
+	b, readErr := io.ReadAll(io.LimitReader(object, maxFile+1))
+	_ = object.Close()
+	if readErr != nil || len(b) > maxFile {
+		return nil, fmt.Errorf("读取附件数据 %s 失败", chunkID)
+	}
+	if isEncryptedPayload(b) {
+		return nil, errVaultEncrypted
+	}
+	return extractRawBytes(b), nil
+}
+
+// 流式导出指定用户的医疗资料、健康记录或行程为 ZIP 压缩包
 func (c *Server) adminUserExport(w http.ResponseWriter, r *http.Request, userID, username string) {
 	if r.Method != "GET" {
 		fail(w, 405, "method not allowed")
@@ -693,8 +892,16 @@ func (c *Server) adminUserExport(w http.ResponseWriter, r *http.Request, userID,
 		fail(w, 400, "无效的导出类别，仅支持 medical、health、journey")
 		return
 	}
+	startStr := strings.TrimSpace(r.URL.Query().Get("startDate"))
+	endStr := strings.TrimSpace(r.URL.Query().Get("endDate"))
+	start, end, err := parseDateRange(startStr, endStr)
+	if err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
+	includeFiles := r.URL.Query().Get("includeFiles") != "0"
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Minute))
 
 	m, _, _, _, err := c.loadUserVault(r.Context(), userID)
 	if errors.Is(err, errVaultEncrypted) {
@@ -706,144 +913,337 @@ func (c *Server) adminUserExport(w http.ResponseWriter, r *http.Request, userID,
 		return
 	}
 
-	kinds := categoryKinds(category)
-	filtered := []careRecord{}
-	for _, rec := range m.Data.Records {
-		if kinds[rec.Kind] {
-			filtered = append(filtered, rec)
+	filtered := filterRecordsByCategoryAndDate(m.Data.Records, category, start, end)
+
+	// 仅预加载 PostgreSQL 中的文件元信息，避免提前把全部附件读入内存导致响应卡顿
+	dbMetaByChunk := map[string]fileDBMeta{}
+	if includeFiles {
+		rows, qErr := c.db.QueryContext(r.Context(),
+			`SELECT id, filename, content_type, size, minio_key FROM anban_files WHERE user_id=$1`,
+			userID)
+		if qErr != nil {
+			fail(w, 503, "读取附件索引失败")
+			return
 		}
-	}
-
-	// 收集所有引用的附件并下载原文件
-	type loadedFile struct {
-		Meta  exportFileMeta
-		Bytes []byte
-	}
-	loadedFiles := map[string]loadedFile{}
-	usedPaths := map[string]bool{}
-
-	for _, rec := range filtered {
-		photoNames := map[string]string{}
-		if photos, err := recordPhotos(rec); err == nil {
-			for _, p := range photos {
-				if p["id"] != "" && p["name"] != "" {
-					photoNames[p["id"]] = p["name"]
+		for rows.Next() {
+			var cid, fn, ct, mk string
+			var sz int64
+			if rows.Scan(&cid, &fn, &ct, &sz, &mk) == nil {
+				dbMetaByChunk[cid] = fileDBMeta{
+					Filename:    fn,
+					ContentType: ct,
+					Size:        sz,
+					MinioKey:    mk,
 				}
 			}
 		}
-		for _, attachID := range recordAttachmentIDs(rec) {
-			if _, exists := loadedFiles[attachID]; exists {
-				continue
+		rows.Close()
+	}
+
+	byID := make(map[string]careRecord, len(filtered))
+	for _, rec := range filtered {
+		byID[rec.ID] = rec
+	}
+	folderDirs := map[string]string{}
+	if category == "medical" {
+		folderDirs = resolveMedicalFolderDirs(filtered)
+	}
+
+	plans := []exportFilePlan{}
+	fileMetaMap := map[string]exportFileMeta{}
+	seenAttach := map[string]bool{}
+	usedPaths := map[string]bool{}
+	var estimatedBytes int64
+
+	if includeFiles {
+		for _, rec := range filtered {
+			photoNames := map[string]string{}
+			if photos, err := recordPhotos(rec); err == nil {
+				for _, p := range photos {
+					if p["id"] != "" && p["name"] != "" {
+						photoNames[p["id"]] = p["name"]
+					}
+				}
 			}
-			rawRef, ok := m.Files[attachID]
-			if !ok {
-				continue
-			}
-			ref, err := parseRemoteAttachmentRef(rawRef)
-			if err != nil {
-				continue
-			}
-			data, dbName, contentType, err := c.readAttachmentBytes(r.Context(), userID, ref)
-			if errors.Is(err, errVaultEncrypted) {
-				fail(w, 409, err.Error())
-				return
-			}
-			if err != nil {
-				fail(w, 502, fmt.Sprintf("读取附件 %s 失败：%s", attachID, err.Error()))
-				return
-			}
-			filename := dbName
-			if filename == "" {
-				filename = rec.Fields["filename"]
-			}
-			if filename == "" {
-				filename = photoNames[attachID]
-			}
-			if filename == "" {
-				filename = attachID + ".bin"
-			}
-			filename = sanitizeFilename(filename)
-			shortID := attachID
-			if len(shortID) > 12 {
-				shortID = shortID[:12]
-			}
-			zipPath := "files/" + shortID + "_" + filename
-			for suffix := 1; usedPaths[zipPath]; suffix++ {
-				zipPath = fmt.Sprintf("files/%s_%d_%s", shortID, suffix, filename)
-			}
-			usedPaths[zipPath] = true
-			loadedFiles[attachID] = loadedFile{
-				Meta: exportFileMeta{
+			for _, attachID := range recordAttachmentIDs(rec) {
+				if seenAttach[attachID] {
+					continue
+				}
+				seenAttach[attachID] = true
+
+				var ref remoteAttachmentRef
+				if rawRef, ok := m.Files[attachID]; ok {
+					parsed, pErr := parseRemoteAttachmentRef(rawRef)
+					if pErr != nil {
+						continue
+					}
+					if parsed.Salt != "" {
+						fail(w, 409, errVaultEncrypted.Error())
+						return
+					}
+					ref = parsed
+				} else if filePattern.MatchString(attachID) {
+					if _, exists := dbMetaByChunk[attachID]; !exists {
+						continue
+					}
+					ref = remoteAttachmentRef{Chunks: []string{attachID}}
+				} else {
+					continue
+				}
+
+				var chunkKeys []string
+				var sumSize int64
+				var dbName, dbType string
+				for idx, cid := range ref.Chunks {
+					meta, exists := dbMetaByChunk[cid]
+					if !exists {
+						fail(w, 502, fmt.Sprintf("附件分块 %s 索引不存在", cid))
+						return
+					}
+					if idx == 0 {
+						dbName = meta.Filename
+						dbType = meta.ContentType
+					}
+					sumSize += meta.Size
+					mk := meta.MinioKey
+					if mk == "" {
+						mk = userID + "/" + cid
+					}
+					chunkKeys = append(chunkKeys, mk)
+				}
+				totalSize := ref.Size
+				if totalSize <= 0 {
+					totalSize = sumSize
+				}
+
+				filename := dbName
+				if filename == "" {
+					filename = rec.Fields["filename"]
+				}
+				if filename == "" {
+					filename = photoNames[attachID]
+				}
+				if filename == "" {
+					filename = attachID + ".bin"
+				}
+				filename = sanitizeFilename(filename)
+				if dbType == "" || dbType == "application/octet-stream" {
+					dbType = detectContentType(filename, nil)
+				}
+
+				shortID := attachID
+				if len(shortID) > 8 {
+					shortID = shortID[:8]
+				}
+
+				// 医疗资料严格按手机端的文件夹层级放入 files/ 对应子目录，并保留干净原文件名
+				zipDir := "files"
+				if category == "medical" && rec.Kind == "document" {
+					if dir, ok := folderDirs[strings.TrimSpace(rec.Fields["folderId"])]; ok && dir != "" {
+						zipDir = dir
+					}
+				}
+				zipPath := buildUniqueZipFilePath(zipDir, filename, shortID, usedPaths)
+
+				meta := exportFileMeta{
 					Path:        zipPath,
 					Filename:    filename,
-					ContentType: contentType,
-					Size:        int64(len(data)),
-				},
-				Bytes: data,
+					ContentType: dbType,
+					Size:        totalSize,
+				}
+				fileMetaMap[attachID] = meta
+				plans = append(plans, exportFilePlan{
+					AttachID: attachID,
+					Meta:     meta,
+					Chunks:   ref.Chunks,
+					Keys:     chunkKeys,
+				})
+				estimatedBytes += totalSize
 			}
 		}
 	}
 
+	sort.Slice(plans, func(i, j int) bool {
+		return plans[i].AttachID < plans[j].AttachID
+	})
+
 	pkg := exportPackage{
-		Format:     transferFormatName,
-		Version:    1,
-		Category:   category,
-		ExportedAt: time.Now().UTC().Format(time.RFC3339),
+		Format:       transferFormatName,
+		Version:      1,
+		Category:     category,
+		ExportedAt:   time.Now().UTC().Format(time.RFC3339),
+		IncludeFiles: includeFiles,
 		SourceUser: map[string]string{
 			"id":       userID,
 			"username": username,
 		},
 		Records: filtered,
-		Files:   map[string]exportFileMeta{},
+		Files:   fileMetaMap,
 	}
-	for id, item := range loadedFiles {
-		pkg.Files[id] = item.Meta
+	if startStr != "" || endStr != "" {
+		pkg.DateRange = map[string]string{
+			"startDate": startStr,
+			"endDate":   endStr,
+		}
 	}
 
-	// 在内存中构建标准 ZIP（若需写入 HTTP 响应，流式写入 zip.Writer 到 w）
-	downloadName := fmt.Sprintf("anban-%s-%s-%s.zip", username, category, time.Now().Format("20060102-150405"))
+	// 先行估算包体积并立即返回 HTTP 响应头，避免前端等待 TTFB 超时或假死
+	manifestPayload, _ := json.MarshalIndent(pkg, "", "  ")
+	totalEstimated := estimatedBytes + int64(len(manifestPayload)) + 8192
+
+	dateTag := ""
+	if startStr != "" || endStr != "" {
+		dateTag = "-" + strings.ReplaceAll(startStr, "-", "") + "_" + strings.ReplaceAll(endStr, "-", "")
+	}
+	downloadName := fmt.Sprintf("anban-%s-%s%s-%s.zip", username, category, dateTag, time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(downloadName)))
+	w.Header().Set("X-Export-Estimated-Bytes", strconv.FormatInt(totalEstimated, 10))
+	w.Header().Set("X-Export-Total-Records", strconv.Itoa(len(filtered)))
+	w.Header().Set("X-Export-Total-Files", strconv.Itoa(len(plans)))
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(200)
 
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+
 	zw := zip.NewWriter(w)
-	defer zw.Close()
+	cleanClose := true
+	defer func() {
+		if cleanClose {
+			_ = zw.Close()
+			_ = rc.Flush()
+		}
+	}()
 
 	// 1. manifest.json
 	if mf, err := zw.Create("manifest.json"); err == nil {
-		enc := json.NewEncoder(mf)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(pkg)
+		_, _ = mf.Write(manifestPayload)
+		_, _ = mf.Write([]byte("\n"))
 	}
 
 	// 2. records.csv（含 UTF-8 BOM 方便 Excel 直接打开阅读）
 	if csvEntry, err := zw.Create("records.csv"); err == nil {
 		_, _ = csvEntry.Write([]byte("\xEF\xBB\xBF"))
-		writeCategoryCSV(csvEntry, category, filtered, loadedFilesMapMeta(pkg.Files))
+		writeCategoryCSV(csvEntry, category, filtered, fileMetaMap)
+	}
+
+	// 2.1 若健康记录中包含肿瘤标志物，额外导出肿瘤标志物逐项明细表 tumor_markers.csv
+	if category == "health" && hasTumorMarkerRecords(filtered) {
+		if tmEntry, err := zw.Create("tumor_markers.csv"); err == nil {
+			_, _ = tmEntry.Write([]byte("\xEF\xBB\xBF"))
+			writeTumorMarkersCSV(tmEntry, filtered)
+		}
 	}
 
 	// 3. README.txt
 	if readme, err := zw.Create("README.txt"); err == nil {
-		_, _ = fmt.Fprintf(readme, "安伴管理端数据导出包\n用户账号：%s\n导出分类：%s\n记录条数：%d\n附件数量：%d\n导出时间：%s\n\n说明：\n1. manifest.json 与 files/ 目录用于安伴管理端导入恢复，请勿破坏其结构。\n2. records.csv 为可读表格汇总，可直接用 Excel 或 WPS 打开查看。\n",
-			username, categoryTitle(category), len(filtered), len(loadedFiles), time.Now().Format("2006-01-02 15:04:05"))
+		dateDesc := "全部时间"
+		if startStr != "" || endStr != "" {
+			sLabel := startStr
+			if sLabel == "" {
+				sLabel = "最初"
+			}
+			eLabel := endStr
+			if eLabel == "" {
+				eLabel = "至今"
+			}
+			dateDesc = sLabel + " 至 " + eLabel
+		}
+		fileModeTip := "包含全部原始附件与图片"
+		if !includeFiles {
+			fileModeTip = "仅导出清单与表格（未包含原始附件；跨账号迁移请勾选包含原始附件）"
+		}
+		extraTip := ""
+		if category == "health" && hasTumorMarkerRecords(filtered) {
+			extraTip = "\n3. tumor_markers.csv 为肿瘤标志物各项检测指标的逐项明细表，方便按指标对比历史变化。\n"
+		}
+		_, _ = fmt.Fprintf(readme, "安伴管理端数据导出包\n用户账号：%s\n导出分类：%s\n时间范围：%s\n导出模式：%s\n记录条数：%d\n附件数量：%d\n导出时间：%s\n\n说明：\n1. manifest.json 与 files/ 目录用于安伴管理端导入恢复，请勿破坏其结构。\n2. records.csv 为可读表格汇总，可直接用 Excel 或 WPS 打开查看。%s",
+			username, categoryTitle(category), dateDesc, fileModeTip, len(filtered), len(plans), time.Now().Format("2006-01-02 15:04:05"), extraTip)
+	}
+	_ = rc.Flush()
+
+	// 4. 若为医疗资料且包含附件，显式写入所有文件夹目录项（含空文件夹），保持与手机端一致的文件夹树
+	if includeFiles && category == "medical" && len(folderDirs) > 0 {
+		dirList := make([]string, 0, len(folderDirs))
+		for _, dir := range folderDirs {
+			dirList = append(dirList, dir+"/")
+		}
+		sort.Strings(dirList)
+		for _, dirEntry := range dirList {
+			hdr := &zip.FileHeader{
+				Name:     dirEntry,
+				Method:   zip.Store,
+				Modified: time.Now(),
+			}
+			hdr.SetMode(fs.ModeDir | 0755)
+			_, _ = zw.CreateHeader(hdr)
+		}
 	}
 
-	// 4. 原始附件二进制文件
-	ids := make([]string, 0, len(loadedFiles))
-	for id := range loadedFiles {
-		ids = append(ids, id)
+	// 5. 滑动窗口并发预取 + 流式写入附件到 ZIP（严格保持顺序且内存占用恒定 <= 16 MB）
+	if !includeFiles || len(plans) == 0 {
+		return
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		item := loadedFiles[id]
-		hdr := &zip.FileHeader{
-			Name:     item.Meta.Path,
-			Method:   zip.Store,
-			Modified: time.Now(),
+
+	var tasks []exportChunkTask
+	for fileIdx, plan := range plans {
+		for chunkIdx, cid := range plan.Chunks {
+			tasks = append(tasks, exportChunkTask{
+				FileIdx:  fileIdx,
+				ChunkIdx: chunkIdx,
+				ChunkID:  cid,
+				MinioKey: plan.Keys[chunkIdx],
+			})
 		}
-		if entry, err := zw.CreateHeader(hdr); err == nil {
-			_, _ = entry.Write(item.Bytes)
+	}
+
+	const maxLookahead = 4
+	futures := make([]chan exportChunkResult, len(tasks))
+	launch := func(idx int) {
+		ch := make(chan exportChunkResult, 1)
+		futures[idx] = ch
+		go func(t exportChunkTask) {
+			data, fErr := c.fetchChunkRawBytes(r.Context(), userID, t.ChunkID, t.MinioKey)
+			ch <- exportChunkResult{Data: data, Err: fErr}
+		}(tasks[idx])
+	}
+	for i := 0; i < len(tasks) && i < maxLookahead; i++ {
+		launch(i)
+	}
+
+	var currentEntry io.Writer
+	currentFileIdx := -1
+	for i, task := range tasks {
+		res := <-futures[i]
+		futures[i] = nil
+		if i+maxLookahead < len(tasks) {
+			launch(i + maxLookahead)
 		}
+		if res.Err != nil {
+			cleanClose = false
+			return
+		}
+		if task.FileIdx != currentFileIdx {
+			currentFileIdx = task.FileIdx
+			plan := plans[task.FileIdx]
+			hdr := &zip.FileHeader{
+				Name:     plan.Meta.Path,
+				Method:   zip.Store,
+				Modified: time.Now(),
+			}
+			entry, err := zw.CreateHeader(hdr)
+			if err != nil {
+				cleanClose = false
+				return
+			}
+			currentEntry = entry
+		}
+		if _, err := currentEntry.Write(res.Data); err != nil {
+			cleanClose = false
+			return
+		}
+		_ = rc.Flush()
 	}
 }
 
@@ -852,6 +1252,274 @@ func loadedFilesMapMeta(files map[string]exportFileMeta) map[string]exportFileMe
 		return map[string]exportFileMeta{}
 	}
 	return files
+}
+
+var journeyCategoryLabels = map[string]string{
+	"picc":  "PICC护理",
+	"port":  "输液港护理",
+	"chemo": "化疗",
+}
+
+type tumorMarkerItem struct {
+	Key    string `json:"key"`
+	Name   string `json:"name"`
+	Abbr   string `json:"abbr"`
+	Value  string `json:"value"`
+	Unit   string `json:"unit"`
+	Ref    string `json:"ref"`
+	Hint   string `json:"hint"`
+	Status string `json:"status"`
+}
+
+func parseTumorMarkerItems(raw string) []tumorMarkerItem {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var items []tumorMarkerItem
+	if json.Unmarshal([]byte(raw), &items) != nil {
+		return nil
+	}
+	var filled []tumorMarkerItem
+	for _, item := range items {
+		if strings.TrimSpace(item.Value) != "" || strings.TrimSpace(item.Status) != "" {
+			filled = append(filled, item)
+		}
+	}
+	return filled
+}
+
+func hasTumorMarkerRecords(records []careRecord) bool {
+	for _, r := range records {
+		if r.Kind == "tumorMarker" {
+			return true
+		}
+	}
+	return false
+}
+
+func markerStatusLabel(status string) string {
+	switch status {
+	case "high":
+		return "偏高↑"
+	case "low":
+		return "偏低↓"
+	case "normal":
+		return "正常"
+	default:
+		return ""
+	}
+}
+
+func formatJSONListOrText(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if list, err := parseJSONStringList(raw); err == nil {
+		return strings.Join(list, "、")
+	}
+	return raw
+}
+
+func attachmentDisplayNames(r careRecord, files map[string]exportFileMeta) string {
+	ids := recordAttachmentIDs(r)
+	if len(ids) == 0 {
+		return ""
+	}
+	var names []string
+	for _, id := range ids {
+		if meta, ok := files[id]; ok && meta.Path != "" {
+			names = append(names, meta.Path)
+		} else if fn := strings.TrimSpace(r.Fields["filename"]); fn != "" {
+			names = append(names, fn)
+		} else {
+			names = append(names, id)
+		}
+	}
+	return strings.Join(names, "; ")
+}
+
+func medicalFolderPath(byID map[string]careRecord, folderID string) string {
+	var parts []string
+	seen := map[string]bool{}
+	cur := strings.TrimSpace(folderID)
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		f, ok := byID[cur]
+		if !ok || f.Kind != "folder" {
+			break
+		}
+		parts = append([]string{f.Fields["title"]}, parts...)
+		cur = strings.TrimSpace(f.Fields["folderId"])
+	}
+	return strings.Join(parts, " / ")
+}
+
+// 为医疗资料中的每个文件夹生成与手机端一致的 files/<文件夹层级> 目录路径（同名同级自动去重）
+func resolveMedicalFolderDirs(records []careRecord) map[string]string {
+	folders := map[string]careRecord{}
+	for _, r := range records {
+		if r.Kind == "folder" {
+			folders[r.ID] = r
+		}
+	}
+	out := make(map[string]string, len(folders))
+	usedDirs := map[string]bool{"files": true}
+
+	var resolve func(id string, visited map[string]bool) string
+	resolve = func(id string, visited map[string]bool) string {
+		if dir, ok := out[id]; ok {
+			return dir
+		}
+		f, ok := folders[id]
+		if !ok || visited[id] {
+			return "files"
+		}
+		visited[id] = true
+		parentDir := "files"
+		if pid := strings.TrimSpace(f.Fields["folderId"]); pid != "" {
+			parentDir = resolve(pid, visited)
+		}
+		seg := sanitizeFilename(f.Fields["title"])
+		candidate := parentDir + "/" + seg
+		if usedDirs[candidate] {
+			shortID := id
+			if len(shortID) > 6 {
+				shortID = shortID[:6]
+			}
+			candidate = fmt.Sprintf("%s/%s_%s", parentDir, seg, shortID)
+			for suffix := 2; usedDirs[candidate]; suffix++ {
+				candidate = fmt.Sprintf("%s/%s_%s_%d", parentDir, seg, shortID, suffix)
+			}
+		}
+		usedDirs[candidate] = true
+		out[id] = candidate
+		return candidate
+	}
+
+	// 按文件夹 ID 排序确保路径分配确定性
+	ids := make([]string, 0, len(folders))
+	for id := range folders {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		resolve(id, map[string]bool{})
+	}
+	return out
+}
+
+// 优先保留原始文件名，同一文件夹内重名时自动在扩展名前追加唯一标识
+func buildUniqueZipFilePath(zipDir, filename, shortID string, usedPaths map[string]bool) string {
+	zipPath := zipDir + "/" + filename
+	if !usedPaths[zipPath] {
+		usedPaths[zipPath] = true
+		return zipPath
+	}
+	ext := filepath.Ext(filename)
+	stem := strings.TrimSuffix(filename, ext)
+	zipPath = fmt.Sprintf("%s/%s_%s%s", zipDir, stem, shortID, ext)
+	for suffix := 2; usedPaths[zipPath]; suffix++ {
+		zipPath = fmt.Sprintf("%s/%s_%s_%d%s", zipDir, stem, shortID, suffix, ext)
+	}
+	usedPaths[zipPath] = true
+	return zipPath
+}
+
+type journeyExportMeta struct {
+	CategoryLabel string
+	StatusLabel   string
+}
+
+// 依据行程及其执行记录关联关系解析中文分类和当前状态
+func resolveJourneyMetaMap(records []careRecord, now time.Time) map[string]journeyExportMeta {
+	byID := make(map[string]careRecord, len(records))
+	entriesByJourney := map[string][]careRecord{}
+	for _, r := range records {
+		byID[r.ID] = r
+		if r.Kind == "journey" {
+			entriesByJourney[r.ID] = append(entriesByJourney[r.ID], r)
+		}
+	}
+	for _, r := range records {
+		if r.Kind == "journeyEntry" {
+			jid := strings.TrimSpace(r.Fields["journeyId"])
+			if jid != "" {
+				entriesByJourney[jid] = append(entriesByJourney[jid], r)
+			}
+		}
+	}
+
+	latestIDByJourney := map[string]string{}
+	for jid, group := range entriesByJourney {
+		sort.Slice(group, func(i, j int) bool {
+			ti, ei := parseFlexibleTime(group[i].Fields["last"])
+			tj, ej := parseFlexibleTime(group[j].Fields["last"])
+			if ei == nil && ej == nil && !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			ai, _ := parseFlexibleTime(group[i].At)
+			aj, _ := parseFlexibleTime(group[j].At)
+			return ai.After(aj)
+		})
+		if len(group) > 0 {
+			latestIDByJourney[jid] = group[0].ID
+		}
+	}
+
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	computeDueStatus := func(nextRaw string) string {
+		nextTime, err := parseFlexibleTime(nextRaw)
+		if err != nil {
+			return "待确认"
+		}
+		nextDay := time.Date(nextTime.Year(), nextTime.Month(), nextTime.Day(), 0, 0, 0, 0, now.Location())
+		days := int(nextDay.Sub(today).Hours() / 24)
+		switch {
+		case days < 0:
+			return fmt.Sprintf("已逾期 %d 天", -days)
+		case days == 0:
+			return "今日执行"
+		case days == 1:
+			return "明天执行"
+		default:
+			return fmt.Sprintf("距下次还有 %d 天", days)
+		}
+	}
+
+	out := make(map[string]journeyExportMeta, len(records))
+	for _, r := range records {
+		rawCat := strings.TrimSpace(r.Fields["category"])
+		jid := r.ID
+		if r.Kind == "journeyEntry" {
+			jid = strings.TrimSpace(r.Fields["journeyId"])
+			if parent, ok := byID[jid]; ok {
+				rawCat = strings.TrimSpace(parent.Fields["category"])
+			}
+		}
+		catLabel := journeyCategoryLabels[rawCat]
+		if catLabel == "" {
+			if rawCat != "" {
+				catLabel = rawCat
+			} else {
+				catLabel = "未知分类"
+			}
+		}
+
+		var statusLabel string
+		if latestIDByJourney[jid] == r.ID {
+			statusLabel = "当前生效 · " + computeDueStatus(r.Fields["next"])
+		} else {
+			statusLabel = "历史记录（已有后续更新）"
+		}
+
+		out[r.ID] = journeyExportMeta{
+			CategoryLabel: catLabel,
+			StatusLabel:   statusLabel,
+		}
+	}
+	return out
 }
 
 func writeCategoryCSV(w io.Writer, category string, records []careRecord, files map[string]exportFileMeta) {
@@ -863,36 +1531,131 @@ func writeCategoryCSV(w io.Writer, category string, records []careRecord, files 
 
 	switch category {
 	case "medical":
-		_ = cw.Write([]string{"ID", "类型", "记录时间", "标题/内容", "医院/科室/医生", "关联标识", "附件文件", "备注"})
+		byID := make(map[string]careRecord, len(records))
+		for _, r := range records {
+			byID[r.ID] = r
+		}
+		_ = cw.Write([]string{
+			"ID", "类型", "记录时间", "标题/名称", "分类/看诊类型",
+			"医院/科室/医生", "正文/诊疗经过/医嘱内容", "出院时间",
+			"所属位置/关联档案/关联看诊", "附件文件", "文件大小", "ZIP内路径", "备注",
+		})
 		for _, r := range sorted {
 			title := r.Fields["title"]
+			if title == "" && r.Kind == "document" {
+				title = r.Fields["filename"]
+			}
 			if title == "" && r.Kind == "instruction" {
-				title = r.Fields["content"]
+				title = strings.Split(r.Fields["content"], "\n")[0]
+			}
+			subType := r.Fields["category"]
+			if r.Kind == "visit" {
+				subType = r.Fields["visitType"]
+			} else if r.Kind == "instruction" && r.Fields["pinned"] == "true" {
+				subType = "已置顶"
 			}
 			org := strings.TrimSpace(strings.Join([]string{r.Fields["hospital"], r.Fields["department"], r.Fields["doctor"]}, " "))
-			rel := r.Fields["folderId"]
-			if r.Kind == "visit" {
-				rel = r.Fields["archiveIds"]
-			} else if r.Kind == "instruction" {
-				rel = r.Fields["visitId"]
+
+			var detailParts []string
+			switch r.Kind {
+			case "visit":
+				if v := strings.TrimSpace(r.Fields["reason"]); v != "" {
+					detailParts = append(detailParts, "就诊/入院原因："+v)
+				}
+				if v := strings.TrimSpace(r.Fields["findings"]); v != "" {
+					detailParts = append(detailParts, "诊疗结果/住院经过："+v)
+				}
+				if v := strings.TrimSpace(r.Fields["plan"]); v != "" {
+					detailParts = append(detailParts, "后续安排："+v)
+				}
+			case "instruction":
+				if v := strings.TrimSpace(r.Fields["content"]); v != "" {
+					detailParts = append(detailParts, v)
+				}
 			}
+
+			var relation string
+			switch r.Kind {
+			case "folder", "document":
+				if p := medicalFolderPath(byID, r.Fields["folderId"]); p != "" {
+					relation = "文件夹：" + p
+				} else {
+					relation = "全部档案根目录"
+				}
+			case "visit":
+				if ids, err := parseJSONStringList(r.Fields["archiveIds"]); err == nil && len(ids) > 0 {
+					var names []string
+					for _, id := range ids {
+						if target, ok := byID[id]; ok {
+							name := target.Fields["title"]
+							if name == "" {
+								name = target.Fields["filename"]
+							}
+							if name != "" {
+								names = append(names, name)
+							} else {
+								names = append(names, id)
+							}
+						} else {
+							names = append(names, id)
+						}
+					}
+					relation = "关联档案：" + strings.Join(names, "、")
+				}
+			case "instruction":
+				if vid := strings.TrimSpace(r.Fields["visitId"]); vid != "" {
+					if v, ok := byID[vid]; ok && v.Fields["title"] != "" {
+						relation = "关联看诊：" + v.Fields["title"]
+					} else {
+						relation = "关联看诊ID：" + vid
+					}
+				}
+			}
+
 			attName := r.Fields["filename"]
-			if meta, ok := files[r.Fields["attachment"]]; ok && meta.Filename != "" {
-				attName = meta.Filename
+			zipPath := ""
+			var sizeBytes int64
+			if sz, err := strconv.ParseInt(strings.TrimSpace(r.Fields["size"]), 10, 64); err == nil && sz > 0 {
+				sizeBytes = sz
+			}
+			if meta, ok := files[r.Fields["attachment"]]; ok {
+				if meta.Filename != "" {
+					attName = meta.Filename
+				}
+				zipPath = meta.Path
+				if meta.Size > 0 {
+					sizeBytes = meta.Size
+				}
+			}
+			sizeText := ""
+			if sizeBytes > 0 {
+				if sizeBytes >= 1024*1024 {
+					sizeText = fmt.Sprintf("%.2f MB", float64(sizeBytes)/(1024*1024))
+				} else {
+					sizeText = fmt.Sprintf("%.1f KB", float64(sizeBytes)/1024)
+				}
 			}
 			_ = cw.Write([]string{
 				r.ID,
 				transferKindLabels[r.Kind],
 				r.At,
 				title,
+				subType,
 				org,
-				rel,
+				strings.Join(detailParts, "\n"),
+				r.Fields["dischargeAt"],
+				relation,
 				attName,
+				sizeText,
+				zipPath,
 				r.Fields["note"],
 			})
 		}
 	case "health":
-		_ = cw.Write([]string{"ID", "指标类型", "记录时间", "数值/状态", "补充详情", "附件/图片数", "备注"})
+		_ = cw.Write([]string{
+			"ID", "指标类型", "记录时间", "数值/状态", "完整详情（含肿瘤标志物明细/机构/诱因等）",
+			"附件/图片数", "附件文件", "备注",
+		})
 		for _, r := range sorted {
 			val, extra := summarizeHealthRecord(r)
 			_ = cw.Write([]string{
@@ -902,16 +1665,24 @@ func writeCategoryCSV(w io.Writer, category string, records []careRecord, files 
 				val,
 				extra,
 				strconv.Itoa(len(recordAttachmentIDs(r))),
+				attachmentDisplayNames(r, files),
 				r.Fields["note"],
 			})
 		}
 	case "journey":
-		_ = cw.Write([]string{"ID", "类型", "行程分类", "记录时间", "上次执行", "下次执行", "周期", "给药次数", "所属行程ID", "图片数", "备注"})
+		metaMap := resolveJourneyMetaMap(records, time.Now())
+		_ = cw.Write([]string{
+			"ID", "记录类型", "行程分类", "执行状态", "记录时间",
+			"上次执行", "下次执行", "周期", "给药次数", "所属行程ID",
+			"图片数", "附件文件", "备注",
+		})
 		for _, r := range sorted {
+			jm := metaMap[r.ID]
 			_ = cw.Write([]string{
 				r.ID,
 				transferKindLabels[r.Kind],
-				r.Fields["category"],
+				jm.CategoryLabel,
+				jm.StatusLabel,
 				r.At,
 				r.Fields["last"],
 				r.Fields["next"],
@@ -919,6 +1690,49 @@ func writeCategoryCSV(w io.Writer, category string, records []careRecord, files 
 				r.Fields["doseNumber"],
 				r.Fields["journeyId"],
 				strconv.Itoa(len(recordAttachmentIDs(r))),
+				attachmentDisplayNames(r, files),
+				r.Fields["note"],
+			})
+		}
+	}
+}
+
+func writeTumorMarkersCSV(w io.Writer, records []careRecord) {
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+
+	_ = cw.Write([]string{
+		"记录ID", "检测时间", "检验机构/医院", "指标简称", "指标名称",
+		"检测值", "单位", "参考范围", "状态", "记录备注",
+	})
+
+	sorted := append([]careRecord(nil), records...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].At > sorted[j].At })
+
+	for _, r := range sorted {
+		if r.Kind != "tumorMarker" {
+			continue
+		}
+		items := parseTumorMarkerItems(r.Fields["markers"])
+		if len(items) == 0 {
+			_ = cw.Write([]string{
+				r.ID, r.At, r.Fields["hospital"], "", "",
+				r.Fields["summary"], "", "", "", r.Fields["note"],
+			})
+			continue
+		}
+		for _, item := range items {
+			statusText := markerStatusLabel(item.Status)
+			_ = cw.Write([]string{
+				r.ID,
+				r.At,
+				r.Fields["hospital"],
+				item.Abbr,
+				item.Name,
+				item.Value,
+				item.Unit,
+				item.Ref,
+				statusText,
 				r.Fields["note"],
 			})
 		}
@@ -928,31 +1742,121 @@ func writeCategoryCSV(w io.Writer, category string, records []careRecord, files 
 func summarizeHealthRecord(r careRecord) (string, string) {
 	switch r.Kind {
 	case "weight":
-		return r.Fields["weight"] + " kg", r.Fields["food"]
+		var details []string
+		if v := strings.TrimSpace(r.Fields["food"]); v != "" {
+			details = append(details, "进食："+v)
+		}
+		if v := strings.TrimSpace(r.Fields["temperature"]); v != "" {
+			details = append(details, "体温："+v+" ℃")
+		}
+		return r.Fields["weight"] + " kg", strings.Join(details, "；")
 	case "temperature":
 		return r.Fields["temperature"] + " ℃", ""
 	case "heartRate":
 		return r.Fields["heartRate"] + " 次/分", ""
 	case "bloodOxygen":
-		return r.Fields["bloodOxygen"] + " %", ""
-	case "bloodGlucose":
-		return r.Fields["bloodGlucose"] + " mmol/L", ""
-	case "stool":
-		return r.Fields["status"], ""
-	case "urine":
-		extra := strings.TrimSpace(strings.Join([]string{r.Fields["color"], r.Fields["appearance"]}, " "))
-		if v := r.Fields["volume"]; v != "" {
-			return r.Fields["status"] + " (" + v + " ml)", extra
+		status := ""
+		if val, err := strconv.ParseFloat(r.Fields["bloodOxygen"], 64); err == nil {
+			if val <= 93 {
+				status = "预警 ≤93%"
+			} else if val < 95 {
+				status = "偏低 <95%"
+			} else {
+				status = "正常"
+			}
 		}
-		return r.Fields["status"], extra
+		return r.Fields["bloodOxygen"] + " %", status
+	case "bloodGlucose":
+		status := ""
+		if val, err := strconv.ParseFloat(r.Fields["bloodGlucose"], 64); err == nil {
+			if val < 3.9 {
+				status = "偏低 <3.9"
+			} else if val > 11.1 {
+				status = "偏高 >11.1"
+			} else {
+				status = "正常"
+			}
+		}
+		return r.Fields["bloodGlucose"] + " mmol/L", status
+	case "stool":
+		return formatJSONListOrText(r.Fields["status"]), ""
+	case "urine":
+		statusText := formatJSONListOrText(r.Fields["status"])
+		if v := strings.TrimSpace(r.Fields["volume"]); v != "" {
+			statusText = statusText + " (" + v + " ml)"
+		}
+		var details []string
+		if c := formatJSONListOrText(r.Fields["color"]); c != "" {
+			details = append(details, "颜色："+c)
+		}
+		if a := formatJSONListOrText(r.Fields["appearance"]); a != "" {
+			details = append(details, "性状："+a)
+		}
+		return statusText, strings.Join(details, "；")
 	case "pain":
-		return r.Fields["score"] + " 分", strings.Join([]string{r.Fields["location"], r.Fields["type"], r.Fields["relief"]}, " / ")
+		var details []string
+		if v := strings.TrimSpace(r.Fields["location"]); v != "" {
+			details = append(details, "部位："+v)
+		}
+		if v := strings.TrimSpace(r.Fields["type"]); v != "" {
+			details = append(details, "类型："+v)
+		}
+		if v := strings.TrimSpace(r.Fields["trigger"]); v != "" {
+			details = append(details, "出现情况："+v)
+		}
+		if v := strings.TrimSpace(r.Fields["relief"]); v != "" {
+			details = append(details, "缓解情况："+v)
+		}
+		return r.Fields["score"] + " 分", strings.Join(details, "；")
 	case "symptom":
-		return r.Fields["name"] + " (" + r.Fields["severity"] + ")", r.Fields["duration"]
+		var details []string
+		if v := strings.TrimSpace(r.Fields["duration"]); v != "" {
+			details = append(details, "持续："+v)
+		}
+		if v := strings.TrimSpace(r.Fields["impact"]); v != "" {
+			details = append(details, "影响："+v)
+		}
+		return r.Fields["name"] + " (" + r.Fields["severity"] + ")", strings.Join(details, "；")
 	case "tumorMarker":
-		return r.Fields["summary"], r.Fields["hospital"]
+		items := parseTumorMarkerItems(r.Fields["markers"])
+		summary := strings.TrimSpace(r.Fields["summary"])
+		if summary == "" && len(items) > 0 {
+			summary = fmt.Sprintf("已录入 %d 项指标", len(items))
+		}
+		var details []string
+		if h := strings.TrimSpace(r.Fields["hospital"]); h != "" {
+			details = append(details, "机构："+h)
+		}
+		if len(items) > 0 {
+			var itemTexts []string
+			for _, item := range items {
+				label := item.Name
+				if item.Abbr != "" {
+					label = item.Name + "(" + item.Abbr + ")"
+				}
+				valPart := strings.TrimSpace(item.Value + " " + item.Unit)
+				var meta []string
+				if st := markerStatusLabel(item.Status); st != "" {
+					meta = append(meta, st)
+				}
+				if item.Ref != "" {
+					meta = append(meta, "参考"+item.Ref)
+				}
+				if len(meta) > 0 {
+					itemTexts = append(itemTexts, fmt.Sprintf("%s: %s [%s]", label, valPart, strings.Join(meta, ", ")))
+				} else {
+					itemTexts = append(itemTexts, fmt.Sprintf("%s: %s", label, valPart))
+				}
+			}
+			details = append(details, strings.Join(itemTexts, "；"))
+		}
+		return summary, strings.Join(details, " | ")
 	case "memory":
-		return r.Fields["title"], r.Fields["filename"]
+		title := strings.TrimSpace(r.Fields["title"])
+		if title == "" {
+			title = "随便记一笔"
+		}
+		return title, strings.TrimSpace(r.Fields["filename"])
 	default:
 		return "", ""
 	}

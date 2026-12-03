@@ -4,6 +4,7 @@ import { sessionCookie } from "@/lib/api";
 export const runtime = "nodejs";
 
 const userIdPattern = /^[a-f0-9]{64}$/;
+const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function GET(request: Request) {
   const token = (await cookies()).get(sessionCookie)?.value;
@@ -12,20 +13,26 @@ export async function GET(request: Request) {
   }
   const { searchParams } = new URL(request.url);
   const userId = searchParams.get("userId") ?? "";
-  if (!userIdPattern.test(userId)) {
-    return Response.json({ error: "无效的用户标识" }, { status: 400 });
+  const startDate = searchParams.get("startDate") ?? "";
+  const endDate = searchParams.get("endDate") ?? "";
+  if (
+    !userIdPattern.test(userId) ||
+    (startDate && !datePattern.test(startDate)) ||
+    (endDate && !datePattern.test(endDate))
+  ) {
+    return Response.json({ error: "无效的查询参数" }, { status: 400 });
   }
 
   try {
     const base = process.env.ANBAN_ADMIN_API_URL || "http://127.0.0.1:8024";
-    const upstream = await fetch(
-      new URL(`/api/v1/admin/users/${userId}/summary`, base),
-      {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: "no-store",
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]),
-      },
-    );
+    const upstreamUrl = new URL(`/api/v1/admin/users/${userId}/summary`, base);
+    if (startDate) upstreamUrl.searchParams.set("startDate", startDate);
+    if (endDate) upstreamUrl.searchParams.set("endDate", endDate);
+    const upstream = await fetch(upstreamUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]),
+    });
     return new Response(upstream.body, {
       status: upstream.status,
       headers: {

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  Calendar,
   CalendarClock,
   CheckCircle2,
   Download,
@@ -13,6 +14,7 @@ import {
   Search,
   Upload,
   User,
+  X,
 } from "lucide-react";
 import type {
   AdminUser,
@@ -27,6 +29,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Switch } from "@/components/ui/switch";
 
 const categoryConfigs: Array<{
   key: TransferCategory;
@@ -82,8 +85,26 @@ function formatTime(value: string | null) {
   });
 }
 
+function formatBytes(bytes: number) {
+  if (bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function localDateInputValue(date: Date) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 type CategoryTransferState = {
   exporting: boolean;
+  exportLoaded: number;
+  exportEstimated: number;
+  exportRecords: number;
+  exportFiles: number;
   importing: boolean;
   progress: number;
   mode: ImportMode;
@@ -93,6 +114,10 @@ type CategoryTransferState = {
 
 const defaultCategoryState = (): CategoryTransferState => ({
   exporting: false,
+  exportLoaded: 0,
+  exportEstimated: 0,
+  exportRecords: 0,
+  exportFiles: 0,
   importing: false,
   progress: 0,
   mode: "merge",
@@ -110,6 +135,9 @@ export function DataTransferPanel({
   const [selectedUserId, setSelectedUserId] = useState<string>(
     initialUsers[0]?.id ?? "",
   );
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [includeFiles, setIncludeFiles] = useState(true);
   const [summary, setSummary] = useState<UserTransferSummary | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState("");
@@ -126,6 +154,12 @@ export function DataTransferPanel({
   const fileInputRefs = useRef<
     Partial<Record<TransferCategory, HTMLInputElement | null>>
   >({});
+  const exportAbortRefs = useRef<
+    Partial<Record<TransferCategory, AbortController>>
+  >({});
+
+  const dateInvalid =
+    Boolean(startDate && endDate) && endDate < startDate;
 
   const filteredUsers = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -145,15 +179,22 @@ export function DataTransferPanel({
 
   useEffect(() => {
     if (!selectedUserId) return;
+    if (startDate && endDate && endDate < startDate) {
+      setSummaryError("结束日期不能早于开始日期");
+      return;
+    }
     const controller = new AbortController();
     async function loadSummary() {
       setSummaryLoading(true);
       setSummaryError("");
       try {
-        const res = await fetch(
-          `/api/transfer/summary?userId=${encodeURIComponent(selectedUserId)}`,
-          { cache: "no-store", signal: controller.signal },
-        );
+        const params = new URLSearchParams({ userId: selectedUserId });
+        if (startDate) params.set("startDate", startDate);
+        if (endDate) params.set("endDate", endDate);
+        const res = await fetch(`/api/transfer/summary?${params.toString()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         const body = await res.json();
         if (!res.ok) {
           setSummary(null);
@@ -174,7 +215,7 @@ export function DataTransferPanel({
     }
     loadSummary();
     return () => controller.abort();
-  }, [selectedUserId, refreshTick]);
+  }, [selectedUserId, startDate, endDate, refreshTick]);
 
   const updateCatState = (
     cat: TransferCategory,
@@ -187,6 +228,8 @@ export function DataTransferPanel({
   };
 
   function handleSelectUser(userId: string) {
+    Object.values(exportAbortRefs.current).forEach((ctrl) => ctrl?.abort());
+    exportAbortRefs.current = {};
     setSelectedUserId(userId);
     setCatStates({
       medical: defaultCategoryState(),
@@ -195,14 +238,56 @@ export function DataTransferPanel({
     });
   }
 
+  function applyDatePreset(days: number | "year" | "all") {
+    if (days === "all") {
+      setStartDate("");
+      setEndDate("");
+      return;
+    }
+    const now = new Date();
+    const endStr = localDateInputValue(now);
+    if (days === "year") {
+      setStartDate(`${now.getFullYear()}-01-01`);
+      setEndDate(endStr);
+      return;
+    }
+    const start = new Date(now);
+    start.setDate(now.getDate() - (days - 1));
+    setStartDate(localDateInputValue(start));
+    setEndDate(endStr);
+  }
+
+  function cancelExport(cat: TransferCategory) {
+    exportAbortRefs.current[cat]?.abort();
+    delete exportAbortRefs.current[cat];
+  }
+
   async function handleExport(cat: TransferCategory) {
-    if (!selectedUserId) return;
-    updateCatState(cat, { exporting: true, error: "", success: "" });
+    if (!selectedUserId || dateInvalid) return;
+    const controller = new AbortController();
+    exportAbortRefs.current[cat] = controller;
+    updateCatState(cat, {
+      exporting: true,
+      exportLoaded: 0,
+      exportEstimated: 0,
+      exportRecords: 0,
+      exportFiles: 0,
+      error: "",
+      success: "",
+    });
     try {
-      const res = await fetch(
-        `/api/transfer/export?userId=${encodeURIComponent(selectedUserId)}&category=${cat}`,
-        { cache: "no-store" },
-      );
+      const params = new URLSearchParams({
+        userId: selectedUserId,
+        category: cat,
+        includeFiles: includeFiles ? "1" : "0",
+      });
+      if (startDate) params.set("startDate", startDate);
+      if (endDate) params.set("endDate", endDate);
+
+      const res = await fetch(`/api/transfer/export?${params.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         updateCatState(cat, {
@@ -211,7 +296,43 @@ export function DataTransferPanel({
         });
         return;
       }
-      const blob = await res.blob();
+
+      const estimated = Number(
+        res.headers.get("X-Export-Estimated-Bytes") || "0",
+      );
+      const totalRecords = Number(
+        res.headers.get("X-Export-Total-Records") || "0",
+      );
+      const totalFiles = Number(
+        res.headers.get("X-Export-Total-Files") || "0",
+      );
+      updateCatState(cat, {
+        exportEstimated: estimated,
+        exportRecords: totalRecords,
+        exportFiles: totalFiles,
+      });
+
+      const chunks: BlobPart[] = [];
+      let loaded = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            updateCatState(cat, { exportLoaded: loaded });
+          }
+        }
+      } else {
+        const buf = await res.arrayBuffer();
+        chunks.push(buf);
+        loaded = buf.byteLength;
+        updateCatState(cat, { exportLoaded: loaded });
+      }
+
+      const blob = new Blob(chunks, { type: "application/zip" });
       const disposition = res.headers.get("Content-Disposition") ?? "";
       const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
       const filename = match
@@ -229,13 +350,22 @@ export function DataTransferPanel({
 
       updateCatState(cat, {
         exporting: false,
-        success: `已生成并下载导出包 ${filename}`,
+        success: `已生成并下载 ${filename}（${formatBytes(blob.size)}，${totalRecords} 条记录${includeFiles ? ` / ${totalFiles} 个附件` : " / 仅清单表格"}）`,
       });
-    } catch {
-      updateCatState(cat, {
-        exporting: false,
-        error: "导出请求失败，请检查网络连接。",
-      });
+    } catch (err) {
+      if ((err as Error).name === "AbortError") {
+        updateCatState(cat, {
+          exporting: false,
+          error: "已取消本次导出。",
+        });
+      } else {
+        updateCatState(cat, {
+          exporting: false,
+          error: "导出请求失败，请检查网络连接。",
+        });
+      }
+    } finally {
+      delete exportAbortRefs.current[cat];
     }
   }
 
@@ -426,6 +556,97 @@ export function DataTransferPanel({
             </Button>
           </div>
 
+          {/* 导出时间段筛选与附件选项 */}
+          <div className="flex flex-col gap-4 rounded-xl border bg-card p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <Calendar className="size-4 text-primary" />
+                <span>导出时间范围筛选</span>
+                <span className="text-xs font-normal text-muted-foreground">
+                  （留空表示导出全部时间；医疗资料与行程会自动补全关联目录和父行程）
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { label: "全部时间", preset: "all" as const },
+                  { label: "近 7 天", preset: 7 as const },
+                  { label: "近 30 天", preset: 30 as const },
+                  { label: "近 3 个月", preset: 90 as const },
+                  { label: "今年", preset: "year" as const },
+                ].map(({ label, preset }) => (
+                  <Button
+                    key={label}
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => applyDatePreset(preset)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="transfer-start-date"
+                    className="text-xs text-muted-foreground"
+                  >
+                    开始日期
+                  </label>
+                  <Input
+                    id="transfer-start-date"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="h-9 w-40"
+                  />
+                </div>
+                <span className="text-xs text-muted-foreground">至</span>
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="transfer-end-date"
+                    className="text-xs text-muted-foreground"
+                  >
+                    结束日期
+                  </label>
+                  <Input
+                    id="transfer-end-date"
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="h-9 w-40"
+                  />
+                </div>
+                {(startDate || endDate) && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => applyDatePreset("all")}
+                  >
+                    清除时间筛选
+                  </Button>
+                )}
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2.5 text-sm">
+                <Switch
+                  checked={includeFiles}
+                  onCheckedChange={setIncludeFiles}
+                />
+                <span>导出包含原始附件与图片</span>
+                <span className="text-xs text-muted-foreground">
+                  {includeFiles
+                    ? "（完整打包原件，适合备份与跨用户迁移）"
+                    : "（仅导出表格与清单，秒级完成）"}
+                </span>
+              </label>
+            </div>
+          </div>
+
           {summaryError && (
             <Alert variant="destructive">
               <AlertTriangle />
@@ -511,16 +732,67 @@ export function DataTransferPanel({
 
                       {/* 导出操作 */}
                       <div className="flex flex-col gap-2">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          className="w-full justify-center"
-                          disabled={disabled || st.exporting || st.importing}
-                          onClick={() => handleExport(key)}
-                        >
-                          <Download data-icon="inline-start" />
-                          {st.exporting ? "正在打包导出…" : `导出${title} (.zip)`}
-                        </Button>
+                        {st.exporting ? (
+                          <div className="flex flex-col gap-2 rounded-lg border bg-muted/40 p-3">
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-foreground">
+                                {st.exportEstimated > 0
+                                  ? `正在传输：${formatBytes(st.exportLoaded)} / 约 ${formatBytes(st.exportEstimated)}`
+                                  : "正在连接并流式打包…"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => cancelExport(key)}
+                                className="inline-flex items-center gap-1 text-destructive hover:underline"
+                              >
+                                <X className="size-3.5" />
+                                取消
+                              </button>
+                            </div>
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                              <div
+                                className="h-full rounded-full bg-primary transition-all duration-200"
+                                style={{
+                                  width: `${
+                                    st.exportEstimated > 0
+                                      ? Math.min(
+                                          99,
+                                          Math.round(
+                                            (st.exportLoaded /
+                                              st.exportEstimated) *
+                                              100,
+                                          ),
+                                        )
+                                      : 15
+                                  }%`,
+                                }}
+                              />
+                            </div>
+                            {st.exportRecords > 0 && (
+                              <p className="text-[11px] text-muted-foreground">
+                                共 {st.exportRecords} 条记录
+                                {includeFiles
+                                  ? ` · ${st.exportFiles} 个附件（流式下载中，无需等待全部打包）`
+                                  : " · 仅清单表格"}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            className="w-full justify-center"
+                            disabled={
+                              disabled || dateInvalid || st.exporting || st.importing
+                            }
+                            onClick={() => handleExport(key)}
+                          >
+                            <Download data-icon="inline-start" />
+                            {includeFiles
+                              ? `导出${title} (.zip)`
+                              : `极速导出${title}表格`}
+                          </Button>
+                        )}
                       </div>
 
                       {/* 导入操作 */}
@@ -623,7 +895,7 @@ export function DataTransferPanel({
               <p>
                 导出的 <code>.zip</code> 压缩包内包含：
                 <code>manifest.json</code>（标准结构化数据，支持跨用户无损恢复）、
-                <code>records.csv</code>（UTF-8 BOM 表格汇总，可直接用 Excel 打开查看）以及{" "}
+                <code>records.csv</code>（UTF-8 BOM 表格汇总，可直接用 Excel 打开查看；含肿瘤标志物时另附 <code>tumor_markers.csv</code> 逐项明细表）以及{" "}
                 <code>files/</code> 目录下的全部原始附件与图片。
               </p>
               <p>
